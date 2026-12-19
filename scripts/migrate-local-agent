@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+# One-time, host-specific migration. Never deletes project data or generations.
+set -Eeuo pipefail
+umask 077
+export PATH=/run/wrappers/bin:/run/current-system/sw/bin
+
+usage() {
+  printf '%s\n' \
+    'Usage: sudo bash scripts/migrate-local-agent [--dry-run] [--yes] [--resume]' \
+    '       [--system /nix/store/...-nixos-system-pradtop-...]' \
+    '' \
+    'Builds the working-tree configuration before downtime unless --system is given.' \
+    'Backs up stopped Durable state, unmounts only known legacy mounts, and activates' \
+    'the replacement temporarily (test, not switch/boot). Leaves manual pause set.' \
+    '--resume clears only a pause created by this script, and only on AC.' \
+    '--yes confirms interruption of any running agent task without a terminal prompt.' \
+    '--dry-run performs read-only preflight; no build, backup, stop, or activation.'
+}
+
+fail() { printf 'Migration: %s\n' "$*" >&2; exit 1; }
+
+dry_run=0
+yes=0
+resume=0
+target=
+while (($#)); do
+  case "$1" in
+    --dry-run) dry_run=1 ;;
+    --yes) yes=1 ;;
+    --resume) resume=1 ;;
+    --system) (($# >= 2)) || fail '--system needs a store path'; target=$2; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) fail "unknown option: $1" ;;
+  esac
+  shift
+done
+((EUID == 0)) || fail 'run this script as root'
+for tool in python3 nix nix-store systemctl findmnt mountpoint umount realpath cp mv mktemp flock podman install sync hostname date; do
+  command -v "$tool" >/dev/null || fail "missing command: $tool"
+done
+repo=$(realpath -- "$(dirname -- "${BASH_SOURCE[0]}")/..")
+base=/persist/local-agent
+pause=$base/manual-pause
+backup=
+downtime=0
+complete=0
+paused_before=0
+[[ ! -e $pause ]] || paused_before=1
+
+# Do not let two migrations interleave. The lock lives outside mutable work mounts.
+if ((!dry_run)); then
+  exec 9>/run/local-agent-migration.lock
+  flock -n 9 || fail 'another migration is running'
+fi
+
+preflight() {
+  [[ $(hostname) == pradtop ]] || fail 'this script is only for pradtop'
+  [[ ! -x /run/current-system/sw/bin/local-pi-exec ]] || fail 'replacement is already active; inspect migration state rather than rerunning'
+  [[ -d $base && ! -L $base ]] || fail 'missing or symlinked agent storage'
+  [[ -f $repo/flake.nix && -f $repo/config/local-agent/session.py ]] || fail 'replacement sources are missing'
+  [[ ! -L $pause ]] || fail 'manual-pause is unexpectedly a symlink'
+  [[ -d $base/control && ! -L $base/control ]] || fail 'unsafe control directory'
+  [[ ! -L $base/work && ! -L $base/work/project ]] || fail 'legacy work paths are unexpectedly symlinked'
+  if [[ -e $base/control/grant.json ]]; then
+    python3 - "$base/control/grant.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+if p.is_symlink() or not p.is_file():
+    raise SystemExit('Unsafe grant record')
+v = json.loads(p.read_text())
+if not isinstance(v, dict) or not isinstance(v.get('hostPath'), str):
+    raise SystemExit('Invalid legacy grant record')
+if 'workspaceId' in v:
+    raise SystemExit('Direct Pi grant already exists; this migration is not needed')
+PY
+  fi
+  if findmnt -rn -M "$base/projects" >/dev/null 2>&1; then
+    fail 'replacement mount root is already mounted; inspect migration state before retrying'
+  fi
+  check_legacy_mounts
+}
+
+check_legacy_mounts() {
+  # Inspect exact mountpoints, including stacked mounts, without descending into
+  # project contents. Reject unknown child mounts rather than unmount recursively.
+  python3 - "$base/work" <<'PY'
+import pathlib, re, sys
+root = sys.argv[1]
+def decode(s):
+    return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), s)
+counts = {}
+for line in pathlib.Path('/proc/self/mountinfo').read_text().splitlines():
+    path = decode(line.split()[4])
+    if path == root or path.startswith(root + '/'):
+        counts[path] = counts.get(path, 0) + 1
+        if path not in (root, root + '/project'):
+            raise SystemExit('Unexpected legacy child mount; inspect findmnt before migration')
+if any(n != 1 for n in counts.values()):
+    raise SystemExit('Stacked legacy mounts; manual inspection required')
+PY
+}
+
+on_exit() {
+  local code=$?
+  if ((downtime && !complete)); then
+    # Fail closed: activation may have partially changed services. Keep a pause
+    # flag and stop consumers; never automatically restore a live database/mount.
+    touch -- "$pause" || true
+    systemctl stop podman-local-agent.service local-agent-control.service || true
+    printf '\nMigration incomplete; agent left paused. Backup: %s\n' "${backup:-not created}" >&2
+    printf 'Inspect the error and the backup recovery notes before retrying.\n' >&2
+  fi
+  exit "$code"
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+preflight
+printf 'Repository: %s\n' "$repo"
+printf 'Current system: %s\n' "$(realpath /run/current-system)"
+printf 'Manual pause already set: %s\n' "$paused_before"
+findmnt -R "$base/work" || true
+if ((dry_run)); then
+  printf '\nPreflight passed. A real run will back up state and temporarily activate the replacement.\n'
+  exit 0
+fi
+
+if [[ -z $target ]]; then
+  printf '\nBuilding replacement before downtime...\n'
+  target=$(nix build --no-link --print-out-paths "path:$repo#nixosConfigurations.pradtop.config.system.build.toplevel")
+fi
+target=$(realpath -e -- "$target")
+[[ $target == /nix/store/*-nixos-system-pradtop-* ]] || fail 'target is not a pradtop NixOS store output'
+[[ -x $target/bin/switch-to-configuration && -x $target/sw/bin/local-pi-exec ]] || fail 'target lacks the replacement command/activation entrypoint'
+[[ ! -e $target/etc/systemd/system/local-agent-api-proxy.service ]] || fail 'target still contains the old API proxy'
+
+if ((!yes)); then
+  [[ -t 0 ]] || fail 'interactive confirmation required; use --yes only if interruption is approved'
+  printf '\nThis will STOP any active agent work, back up state, unmount the old grant,\nand temporarily activate the replacement. Host project files will not be copied or deleted.\n'
+  read -r -p 'Type MIGRATE to proceed: ' answer
+  [[ $answer == MIGRATE ]] || fail 'cancelled'
+fi
+
+# Root-only backup outside all container mounts. Pin both generations for recovery;
+# neither system profiles nor bootloader generations are changed or deleted.
+backup_parent=/persist/local-agent-migrations
+[[ ! -L $backup_parent ]] || fail 'backup root is unexpectedly a symlink'
+install -d -m 0700 -o root -g root -- "$backup_parent"
+backup=$(mktemp -d "$backup_parent/migration-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
+printf '%s\n' "$paused_before" > "$backup/previous-manual-pause"
+previous=$(realpath /run/current-system)
+printf '%s\n' "$previous" > "$backup/previous-system-path"
+printf '%s\n' "$target" > "$backup/target-system-path"
+nix-store --add-root "$backup/previous-system" --indirect --realise "$previous" >/dev/null
+nix-store --add-root "$backup/target-system" --indirect --realise "$target" >/dev/null
+findmnt --json > "$backup/mounts-before.json"
+systemctl show local-agent-power local-agent-control podman-local-agent > "$backup/services-before.txt"
+printf 'Backup: %s\n' "$backup"
+
+cat > "$backup/RECOVERY.txt" <<EOF
+This migration used temporary test activation; it did not change the boot profile.
+Previous system: $previous
+Target system: $target
+Previous manual-pause existed: $paused_before
+
+On failure, keep /persist/local-agent/manual-pause in place and inspect logs.
+Do not blindly rerun or recursively unmount/delete anything.
+
+Rollback outline (root, after reviewing the mount table):
+1. Stop podman-local-agent and local-agent-control with manual pause set.
+2. Inspect/unmount only the new active project bind beneath
+   /persist/local-agent/projects, then its propagation parent if needed.
+3. Activate $previous/bin/switch-to-configuration test.
+4. Stop the old controller before restoring the saved grant metadata from this
+   backup, then restart it. The old controller will recreate the ID-mapped bind
+   when the original host project is explicitly granted again.
+5. Original Durable state/token were left in place. Do not overwrite a live
+   database. The stopped copies here are for recovery if separately needed.
+6. Clear manual pause only when desired and safe on AC. If pause existed before
+   migration, leave it until the user explicitly chooses to resume.
+
+Host project files were never copied or deleted by this script. Backups may contain
+credentials: keep this directory root-only and never commit it to the repository.
+EOF
+
+legacy_cid=
+if [[ -f /run/local-agent/ctr-id ]]; then
+  legacy_cid=$(</run/local-agent/ctr-id)
+  [[ $legacy_cid =~ ^[0-9a-f]{64}$ ]] || fail 'invalid legacy container ID'
+fi
+
+# Mark downtime before the first mutation so every later error leaves a pause.
+downtime=1
+touch -- "$pause"
+systemctl stop podman-local-agent.service local-agent-control.service
+for unit in podman-local-agent.service local-agent-control.service; do
+  state=$(systemctl show --property=ActiveState --value "$unit")
+  [[ $state == inactive || $state == failed ]] || fail "$unit has not stopped"
+done
+# Verify the actual managed container stopped as well, not just its service unit.
+running=$(podman ps --no-trunc --format '{{.ID}}')
+if [[ -n $legacy_cid ]]; then
+  [[ $'\n'$running$'\n' != *$'\n'"$legacy_cid"$'\n'* ]] || fail 'legacy container is still running'
+fi
+names=$(podman ps --format '{{.Names}}')
+[[ $'\n'$names$'\n' != *$'\nlocal-agent\n'* ]] || fail 'managed container is still running'
+check_legacy_mounts
+
+# Copy only known state, never the work tree or its mounted host project.
+for item in state api-token; do
+  if [[ -e $base/$item || -L $base/$item ]]; then
+    [[ ! -L $base/$item ]] || fail "unexpected symlink: $item"
+    cp -a --one-file-system -- "$base/$item" "$backup/"
+  fi
+done
+if [[ -e $base/control/grant.json ]]; then
+  cp -a -- "$base/control/grant.json" "$backup/grant.json"
+fi
+sync
+printf 'Stopped-state backup complete.\n' > "$backup/backup-complete"
+
+# No force/lazy/recursive unmounts: fail safely on a busy or unexpected mount.
+if mountpoint -q "$base/work/project"; then
+  umount -- "$base/work/project"
+fi
+if mountpoint -q "$base/work"; then
+  umount -- "$base/work"
+fi
+# A normal oneshot stop does not unmount anything; the known mounts above are gone.
+systemctl stop local-agent-work-mount.service
+if [[ -e $base/control/grant.json ]]; then
+  mv -- "$base/control/grant.json" "$backup/retired-grant.json"
+fi
+printf 'Legacy grant retired; original host project remains untouched.\n' > "$backup/grant-retired"
+
+printf '\nTemporarily activating replacement...\n'
+"$target/bin/switch-to-configuration" test
+[[ $(realpath /run/current-system) == "$target" ]] || fail 'current system does not match target'
+[[ -x /run/current-system/sw/bin/local-pi ]] || fail 'local-pi was not installed'
+[[ $(systemctl show --property=LoadState --value local-agent-api-proxy.service) == not-found ]] || fail 'old API proxy still exists'
+systemctl is-active --quiet local-agent-control.service || fail 'new grant controller is not active'
+[[ -e $pause ]] || fail 'manual pause disappeared during activation'
+printf 'Temporary activation complete.\n' > "$backup/activation-complete"
+
+if ((resume && !paused_before)); then
+  # The power controller remains the only component allowed to start the workload.
+  ac=0
+  for supply in /sys/class/power_supply/*; do
+    [[ -r $supply/type && -r $supply/online ]] || continue
+    type=$(<"$supply/type")
+    online=$(<"$supply/online")
+    if [[ $type == Mains || $type == USB || $type == USB_C ]]; then
+      [[ $online != 1 ]] || ac=1
+    fi
+  done
+  ((ac)) || fail '--resume requested but external power is not online'
+  rm -- "$pause"
+  systemctl start local-agent-power.service
+  printf 'Pause cleared; the existing power/resource controller will start inference when permitted.\n'
+elif ((resume && paused_before)); then
+  printf 'Preserving the pre-existing manual pause despite --resume.\n'
+else
+  printf 'Agent left paused. Clear manual-pause on AC when ready for acceptance tests.\n'
+fi
+complete=1
+printf '\nMigration complete (temporary activation only). Backup: %s\n' "$backup"
+printf 'As your normal user, test: cd <disposable-project>; local-pi\n'
+printf 'Real model/tool, project ownership, and power/sleep acceptance checks remain.\n'

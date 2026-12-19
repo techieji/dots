@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# path: includes new sources without staging unrelated user changes.
+runner=$(nix build --no-link --print-out-paths "path:$PWD#packages.x86_64-linux.pi-web-search-tests")
+exec "$runner/bin/test-pi-web-search" "$@"

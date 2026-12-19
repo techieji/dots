@@ -11,6 +11,7 @@ QtObject {
   signal failed
 
   readonly property bool preview: Quickshell.env("DOTS_LOCK_MODE") === "preview"
+  readonly property bool suspend: Quickshell.env("DOTS_LOCK_MODE") === "suspend"
   readonly property bool recovery: Quickshell.env("DOTS_LOCK_RECOVERY") === "1"
   readonly property string user: Quickshell.env("USER") || Quickshell.env("LOGNAME") || "prajasekar"
 
@@ -34,7 +35,10 @@ QtObject {
     messageIsError = false
     unlockLatched = false
 
-    if (recovery) {
+    if (suspend) {
+      phase = "awaiting-auth"
+      startFingerprint()
+    } else if (recovery) {
       phase = "cooling"
       coolingTimer.restart()
     } else {

@@ -1,15 +1,14 @@
-{ config, inputs, lib, pkgs, system, ... }:
+{ config, lib, pkgs, ... }:
 let
   cfg = config.services.avizoContrast;
-  hyprlandPackage = inputs.hyprland.packages.${system}.hyprland;
 
   controller = pkgs.writeShellApplication {
     name = "avizo-contrast";
     runtimeInputs = [
       pkgs.avizo
+      pkgs.brightnessctl
       pkgs.gawk
       pkgs.grim
-      hyprlandPackage
       pkgs.jq
       pkgs.netpbm
       pkgs.pipewire
@@ -78,8 +77,15 @@ let
       case "''${1:-}" in
         brightness)
           [[ $# -eq 2 ]] || { echo "Usage: avizo-contrast brightness DELTA" >&2; exit 2; }
-          hyprctl hyprsunset gamma "$2"
-          level=$(hyprctl hyprsunset gamma)
+          case "$2" in
+            +*) adjustment="''${2#+}%+" ;;
+            -*) adjustment="''${2#-}%-" ;;
+            *) echo "Brightness delta must start with + or -" >&2; exit 2 ;;
+          esac
+          brightnessctl --device amdgpu_bl1 set "$adjustment" >/dev/null
+          level=$(brightnessctl --machine-readable --device amdgpu_bl1 info \
+            | awk -F, 'NR == 1 { gsub(/%/, "", $4); print $4 }')
+          [[ $level =~ ^[0-9]+$ ]] || { echo "Unable to read brightness" >&2; exit 1; }
           if (( level < 33 )); then
             icon=brightness_low
           elif (( level < 66 )); then

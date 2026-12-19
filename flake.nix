@@ -13,7 +13,7 @@
     antigravity-nix = { url = "github:jacopone/antigravity-nix"; inputs.nixpkgs.follows = "nixpkgs"; };
     direnv-instant = { url = "github:Mic92/direnv-instant"; inputs.nixpkgs.follows = "nixpkgs"; };
     serena = { url = "github:oraios/serena"; inputs.nixpkgs.follows = "nixpkgs"; };
-    task-unifier = { url = "path:/home/prajasekar/Documents/projects/jobs"; inputs.nixpkgs.follows = "nixpkgs"; };
+    wluma = { url = "github:maximbaz/wluma"; inputs.nixpkgs.follows = "nixpkgs"; };
     hyprland = { url = "github:hyprwm/Hyprland/v0.56.2"; inputs.nixpkgs.follows = "nixpkgs"; };
     hyprshell = { url = "github:H3rmt/hyprshell/v4.11.0-alpha.1"; inputs.nixpkgs.follows = "nixpkgs"; };
   };
@@ -24,7 +24,25 @@
     hyprlandPackage = inputs.hyprland.packages.${system}.hyprland.overrideAttrs (old: {
       patches = (old.patches or []) ++ [ ./patches/hyprland-workspace-motion-blur.patch ];
     });
+    piWeb = import ./config/pi/packages.nix { pkgs = nixpkgs.legacyPackages.${system}; };
   in {
+    packages.${system} = {
+      pi-web-search = piWeb.extension;
+      pi-codex-usage = piWeb.codexUsageExtension;
+      pi-web-search-workspace = piWeb.workspace;
+      pi-web-search-tests = piWeb.test;
+    };
+    devShells.${system}.pi-web-search = nixpkgs.legacyPackages.${system}.mkShell {
+      packages = with nixpkgs.legacyPackages.${system}; [ nodejs typescript ddgr python3Packages.trafilatura pi-coding-agent ];
+      PI_WEB_PI = "${nixpkgs.legacyPackages.${system}.pi-coding-agent}/bin/pi";
+    };
+    checks.${system} = {
+      local-agent = self.nixosConfigurations.pradtop.config.system.build.local-agent-tests;
+      pi-web-search = nixpkgs.legacyPackages.${system}.runCommand "pi-web-search-check" {} ''
+        ${piWeb.test}/bin/test-pi-web-search
+        touch $out
+      '';
+    };
     nixosConfigurations.pradtop = nixpkgs.lib.nixosSystem {
       specialArgs = { inherit inputs hyprlandPackage; };
       modules = [

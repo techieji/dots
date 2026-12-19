@@ -1,0 +1,23 @@
+{
+  "providers": {
+    "llamacpp": {
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "api": "openai-completions",
+      "apiKey": "local",
+      "compat": {
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": false,
+        "thinkingFormat": "qwen-chat-template"
+      },
+      "models": [{
+        "id": "Qwen3-8B-Q4_K_M.gguf",
+        "name": "Local Qwen3 8B",
+        "reasoning": true,
+        "input": ["text"],
+        "contextWindow": 8192,
+        "maxTokens": 2048,
+        "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+      }]
+    }
+  }
+}

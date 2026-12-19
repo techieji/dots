@@ -50,7 +50,7 @@ On this last one, important notes:
    [swaync](https://github.com/ErikReider/SwayNotificationCenter#configuring) for notification manager, 
    [avizo](https://github.com/heyjuvi/avizo) for brightness, audio, and mic popups.
  - Misc:
-   [hyprsunset](https://wiki.hypr.land/Hypr-Ecosystem/hyprsunset/) combined with a custom systemd service to match outdoor light.
+   [wluma](https://github.com/maximbaz/wluma) for content-aware display brightness and gamma control.
    [onedrive](https://github.com/abraunegg/onedrive) sync capability (command line only).
    [stylix](https://github.com/nix-community/stylix) for theming.
    [nh](https://github.com/nix-community/nh) for building the system.
@@ -81,8 +81,8 @@ to switch to persisting all app config if need be).
  - `swaync.css` is also a nix function. This is because the stylix options are dumb and don't let me inject my own CSS? Actually
    this seems wrong. This is fixable.
  - Vim plugins are maintained in `home.nix`. Everything else is in `config/vimrc`.
- - There is a custom shader in `resources/shader.frag` that uses arctan to reduce the intensity of bright colors. This affects the fidelity
-   of colors.
+ - Wluma manages the internal display's hardware brightness relative to the user-selected baseline. Gamma dimming and color temperature
+   remain available with `wluma set dim eDP-1 20%`, `wluma set temperature eDP-1 4500K`, and the neutral resets `0%` and `neutral`.
 
 Impurities:
  - Networking configurations are persisted instead of being in `configuration.nix`.

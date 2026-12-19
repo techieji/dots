@@ -2,7 +2,7 @@
 # your system.  Help is available in the configuration.nix(5) man page
 # and in the NixOS manual (accessible by running ‘nixos-help’).
 
-{ config, pkgs, lib, inputs, ... }:
+{ config, pkgs, lib, inputs, hyprlandPackage, ... }:
 let
   codexHarness = pkgs.writeShellApplication {
     name = "codex-harness";
@@ -14,7 +14,11 @@ let
     managedDir = "${codexHarness}/bin";
   };
 in {
-  imports = [ ./hardware-configuration.nix inputs.impermanence.nixosModules.impermanence ];
+  imports = [
+    ./hardware-configuration.nix
+    ./config/local-agent
+    inputs.impermanence.nixosModules.impermanence
+  ];
 
   # Bootloader.
   boot.loader.systemd-boot.enable = true;
@@ -38,6 +42,16 @@ in {
  
   networking.networkmanager.enable = true;        # Enable networking
   programs.nm-applet.enable = true;         # Enable network manager applet
+
+  # NetworkManager delegates EAP-TLS file loading to the sandboxed
+  # wpa_supplicant service. Expose the persisted SecureW2 enrollment at a path
+  # inside that sandbox; home directories are intentionally inaccessible.
+  systemd.services.wpa_supplicant.serviceConfig.BindReadOnlyPaths = lib.mkAfter [
+    "/persist/home/prajasekar/.joinnow"
+  ];
+  systemd.tmpfiles.rules = [
+    "z /persist/home/prajasekar/.joinnow/tls-client-certs/*.p12 0640 prajasekar wpa_supplicant -"
+  ];
 
   # Internationalisation properties.
   time.timeZone = "America/New_York";
@@ -82,6 +96,16 @@ in {
   services.blueman.enable = true;
 
   services.fprintd.enable = true;      # Fingerprint
+
+  # Separate stacks let fingerprint scanning and password entry run in parallel.
+  security.pam.services = {
+    dots-lock-password.text = ''
+      auth required ${config.security.pam.package}/lib/security/pam_unix.so
+    '';
+    dots-lock-fingerprint.text = ''
+      auth required ${config.services.fprintd.package}/lib/security/pam_fprintd.so
+    '';
+  };
 
   fileSystems."/persist" = {
     device = "/dev/disk/by-uuid/3d3f9482-968e-46a2-b464-637b97a82845";
@@ -136,9 +160,13 @@ in {
     hashedPasswordFile = "/persist/secrets/prajasekar-password-hash";
     isNormalUser = true;
     description = "Pradhyum Rajasekar";
-    extraGroups = [ "networkmanager" "wheel" "ydotool" ];
+    extraGroups = [ "networkmanager" "video" "wheel" "ydotool" ];
     linger = true;
   };
+
+  services.udev.extraRules = ''
+    ACTION=="add", SUBSYSTEM=="backlight", KERNEL=="amdgpu_bl1", RUN+="${pkgs.coreutils}/bin/chgrp video /sys/class/backlight/%k/brightness", RUN+="${pkgs.coreutils}/bin/chmod g+w /sys/class/backlight/%k/brightness"
+  '';
 
   systemd.services."getty@tty1" = {     # Autologin?
     overrideStrategy = "asDropin";
@@ -154,9 +182,14 @@ in {
 
   services.upower.enable = true;
 
+  # Hyprland's lid binding acquires the session lock before it suspends. Letting
+  # logind suspend independently races that path and can expose the session
+  # briefly on resume while the lock surface is still being established.
+  services.logind.settings.Login.HandleLidSwitch = "ignore";
+
   programs.hyprland = {
     enable = true;
-    package = inputs.hyprland.packages.${pkgs.stdenv.hostPlatform.system}.hyprland;
+    package = hyprlandPackage;
     portalPackage = inputs.hyprland.packages.${pkgs.stdenv.hostPlatform.system}.xdg-desktop-portal-hyprland;
     withUWSM = true;
     xwayland.enable = true;
@@ -168,7 +201,7 @@ in {
 
   xdg.portal = {
     enable = true;
-    extraPortals = [ inputs.hyprland.packages.${pkgs.stdenv.hostPlatform.system}.xdg-desktop-portal-hyprland ];
+    extraPortals = [ pkgs.xdg-desktop-portal-gtk ];
     config.hyprland.default = [ "hyprland" "gtk" ];
   };
 

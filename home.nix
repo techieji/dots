@@ -96,7 +96,7 @@ let
       fi
 
       if [[ $mode == suspend ]]; then
-        run_ui lock 0 &
+        run_ui suspend 0 &
         ui_pid=$!
         for _ in $(seq 1 100); do
           if [[ -e $runtime_dir/ready ]]; then
@@ -153,6 +153,7 @@ let
   xdg = {
     dataHome = ".local/share";
     configHome = ".config";
+    stateHome = ".local/state";
   };
 in {
   imports = [
@@ -160,8 +161,8 @@ in {
     inputs.direnv-instant.homeModules.direnv-instant
     inputs.hyprshell.homeModules.default
     ./config/codex
+    ./config/pi
     ./config/avizo.nix
-    ./config/task-unifier.nix
   ];
 
   home.persistence."/persist/" = {
@@ -170,7 +171,8 @@ in {
       "${xdg.dataHome}/zoxide" "${xdg.configHome}/net.imput.helium"
       "${xdg.configHome}/onedrive" "${xdg.configHome}/Slack" "${xdg.configHome}/discord"
       ".codex" ".vim" ".joinnow"   # Codex state, Ultisnips, and eduroam certificates
-      ".agents" ".serena" ".local/state/codex-harness" ".local/share/codex-harness"
+      ".agents" ".pi" ".serena" "${xdg.stateHome}/codex-harness" "${xdg.stateHome}/vim"
+      "${xdg.stateHome}/wluma" ".local/share/codex-harness"
     ];
   };
  
@@ -187,6 +189,8 @@ in {
     libreoffice-qt
     pass
     signal-desktop
+    proton-vpn
+    pi-coding-agent
     ( iosevkaRadon.overrideAttrs (old: {
       nativeBuildInputs = (old.nativeBuildInputs or []) ++ [ pkgs.nerd-font-patcher ];
       postInstall = (old.postInstall or "") + ''
@@ -390,11 +394,38 @@ in {
     '';
   };
 
-  services.hyprsunset = {
+  services.wluma = {
     enable = true;
+    package = inputs.wluma.defaultPackage.${system};
     settings = {
-      profile = [
-        { identity = true; }
+      als.none = { };
+      idle.enabled = false;
+      output = {
+        backlight = [
+          {
+            name = "eDP-1";
+            path = "/sys/class/backlight/amdgpu_bl1";
+            capturer = "wayland";
+            gamma = true;
+            predictor.manual.points = [
+              { als = 0; luma = 0; reduction = 0; }
+              { als = 0; luma = 25; reduction = 0; }
+              { als = 0; luma = 50; reduction = 10; }
+              { als = 0; luma = 75; reduction = 30; }
+              { als = 0; luma = 100; reduction = 50; }
+            ];
+          }
+        ];
+        ddcutil = map (name: { inherit name; enabled = false; }) [
+          "DP-1" "DP-2" "DP-3" "DP-4" "DP-5" "DP-6" "HDMI-A-1"
+        ];
+      };
+      keyboard = [
+        {
+          name = "keyboard";
+          path = "/sys/class/leds/tpacpi::kbd_backlight";
+          enabled = false;
+        }
       ];
     };
   };

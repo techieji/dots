@@ -44,7 +44,16 @@ set expandtab
 set smarttab
 set shiftwidth=0
 set tabstop=4
-set undodir=/home/prajasekar/.vim/undo
+
+if empty($XDG_STATE_HOME)
+    let s:vim_state_home = expand('~/.local/state')
+else
+    let s:vim_state_home = expand($XDG_STATE_HOME)
+endif
+let &undodir = s:vim_state_home . '/vim/undo//'
+if !isdirectory(&undodir)
+    call mkdir(&undodir, 'p', 0700)
+endif
 set undofile
 
 set number

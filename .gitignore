@@ -4,3 +4,4 @@
 .playwright-mcp
 tags
 **/__pycache__
+testdir/

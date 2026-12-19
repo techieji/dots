@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+extension=$(nix build --no-link --print-out-paths "path:$PWD#packages.x86_64-linux.pi-web-search")
+# A private snapshot includes generated paths/dependencies without writing into
+# the working tree or touching the user's installed extensions/settings.
+umask 077
+work=$(mktemp -d "${TMPDIR:-/tmp}/pi-web-dev.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+cp "$extension/"*.ts "$extension/package.json" "$work/"
+ln -s "$extension/node_modules" "$work/node_modules"
+pi=$(nix eval --raw "path:$PWD#devShells.x86_64-linux.pi-web-search.PI_WEB_PI")
+printf 'Loading working-tree snapshot: %s/index.ts (restart after edits)\n' "$work" >&2
+"$pi" -e "$work/index.ts" "$@"

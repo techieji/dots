@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -u
+
+unit=${LOCAL_AGENT_UNIT:-podman-local-agent.service}
+manual_pause=${LOCAL_AGENT_MANUAL_PAUSE:-/persist/local-agent/manual-pause}
+sleep_flag=${LOCAL_AGENT_SLEEP_FLAG:-/run/local-agent-sleeping}
+minimum_disk_bytes=${LOCAL_AGENT_MINIMUM_DISK_BYTES:-32212254720}
+minimum_memory_kib=${LOCAL_AGENT_MINIMUM_MEMORY_KIB:-4194304}
+stable_since=0
+
+external_power_online() {
+  local supply type online found=1
+  for supply in /sys/class/power_supply/*; do
+    [[ -r "$supply/type" && -r "$supply/online" ]] || continue
+    read -r type < "$supply/type" || continue
+    [[ "$type" == Mains || "$type" == USB || "$type" == USB_C ]] || continue
+    read -r online < "$supply/online" || continue
+    if [[ "$online" == 1 ]]; then found=0; break; fi
+  done
+  return "$found"
+}
+
+resources_ok() {
+  local available_disk available_memory
+  available_disk=$(df --output=avail -B1 /persist 2>/dev/null | tail -n 1 | tr -d ' ') || return 1
+  available_memory=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo) || return 1
+  [[ "$available_disk" =~ ^[0-9]+$ && "$available_memory" =~ ^[0-9]+$ ]] || return 1
+  (( available_disk >= minimum_disk_bytes && available_memory >= minimum_memory_kib ))
+}
+
+stop_agent() {
+  systemctl stop "$unit" || true
+}
+
+# shellcheck disable=SC2329 # invoked by the EXIT trap
+cleanup() {
+  stop_agent
+}
+trap cleanup EXIT
+trap 'exit 0' TERM INT
+# A crash or an older sleep unit may leave the volatile flag behind after resume.
+if [[ -e "$sleep_flag" ]] && ! systemctl is-active --quiet sleep.target; then
+  rm -f "$sleep_flag"
+fi
+systemd-notify --ready || true
+
+while true; do
+  now=$(date +%s)
+  if external_power_online && [[ ! -e "$manual_pause" && ! -e "$sleep_flag" ]] && resources_ok; then
+    if (( stable_since == 0 )); then stable_since=$now; fi
+    unit_state=$(systemctl show --property=ActiveState --value "$unit" 2>/dev/null || printf 'failed')
+    if (( now - stable_since >= 5 )) && [[ "$unit_state" == inactive || "$unit_state" == failed ]]; then
+      # Recheck immediately before launch; unknown or changed power means no start.
+      if external_power_online && [[ ! -e "$manual_pause" && ! -e "$sleep_flag" ]] && resources_ok; then
+        systemctl start --no-block "$unit" || true
+      fi
+    fi
+  else
+    stable_since=0
+    unit_state=$(systemctl show --property=ActiveState --value "$unit" 2>/dev/null || printf 'inactive')
+    if [[ "$unit_state" == active || "$unit_state" == activating || "$unit_state" == reloading ]]; then stop_agent; fi
+  fi
+  systemd-notify WATCHDOG=1 || true
+  sleep 2
+done
